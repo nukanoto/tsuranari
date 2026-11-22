@@ -20,7 +20,6 @@ const validEvent = {
   end: "2026-11-16",
   unit: "half",
   excludeWeekends: true,
-  mode: "ng",
   memo: "オンライン可",
 };
 
@@ -47,9 +46,9 @@ describe("イベント作成", () => {
     expect(ev.dates).toHaveLength(4);
   });
 
-  it("授業単位の枠は時間帯を持ち、昼休みは 2 限と 3 限の間に入る", async () => {
-    const lunch = await getEvent(await createEvent({ unit: "class_1_6_lunch" }));
-    expect(lunch.slots).toEqual([
+  it("授業単位の枠は時間帯を持ち、昼休みは 2 限と 3 限の間、放課後は最後に入る", async () => {
+    const day = await getEvent(await createEvent({ unit: "class_1_6_lunch_after" }));
+    expect(day.slots).toEqual([
       { label: "1限", time: "8:40-9:55" },
       { label: "2限", time: "10:10-11:25" },
       { label: "昼休み", time: "11:25-12:15" },
@@ -57,13 +56,10 @@ describe("イベント作成", () => {
       { label: "4限", time: "13:45-15:00" },
       { label: "5限", time: "15:15-16:30" },
       { label: "6限", time: "16:45-18:00" },
+      { label: "放課後", time: "18:00〜" },
     ]);
-    const both = await getEvent(await createEvent({ unit: "class_1_6_lunch_after" }));
-    expect(both.slots.at(2)?.label).toBe("昼休み");
-    expect(both.slots.at(-1), "放課後は最後に来ること").toEqual({
-      label: "放課後",
-      time: "18:00〜",
-    });
+    const plain = await getEvent(await createEvent({ unit: "class_1_6" }));
+    expect(plain.slots.map((s) => s.label)).toEqual(["1限", "2限", "3限", "4限", "5限", "6限"]);
   });
 
   it("時刻そのものが名前の枠には時間帯を付けない", async () => {
@@ -71,22 +67,6 @@ describe("イベント作成", () => {
     expect(hourly.slots[0]).toEqual({ label: "8:00" });
     const half = await getEvent(await createEvent({ unit: "half_hour_8_18" }));
     expect(half.slots.slice(0, 2)).toEqual([{ label: "8:00" }, { label: "8:30" }]);
-  });
-
-  it("昼休みを含まない授業単位の枠は変わらない", async () => {
-    // Existing answers store slot indexes, so these lists must never change.
-    const plain = await getEvent(await createEvent({ unit: "class_1_6" }));
-    expect(plain.slots.map((s) => s.label)).toEqual(["1限", "2限", "3限", "4限", "5限", "6限"]);
-    const after = await getEvent(await createEvent({ unit: "class_1_6_after" }));
-    expect(after.slots.map((s) => s.label)).toEqual([
-      "1限",
-      "2限",
-      "3限",
-      "4限",
-      "5限",
-      "6限",
-      "放課後",
-    ]);
   });
 
   it("期間はちょうど 100 日まで許可し、101 日は拒否する", async () => {
@@ -105,7 +85,8 @@ describe("イベント作成", () => {
     ["終了日が開始日より前", { start: "2026-11-16", end: "2026-11-13" }],
     ["存在しない日付", { start: "2026-02-30" }],
     ["未知の時間単位", { unit: "minute" }],
-    ["未知の回答方式", { mode: "maybe" }],
+    ["廃止した時間単位 (放課後のみ)", { unit: "class_1_6_after" }],
+    ["廃止した時間単位 (昼休みのみ)", { unit: "class_1_6_lunch" }],
     ["土日だけの期間で土日を除外", { start: "2026-11-14", end: "2026-11-15" }],
   ])("%s の場合は 400 を返す", async (_, overrides) => {
     const res = await call("POST", "/api/events", { ...validEvent, ...overrides });
@@ -149,6 +130,43 @@ describe("回答", () => {
 
     expect((await call("DELETE", `/api/events/${id}/responses/${rid}`)).status).toBe(204);
     expect((await getEvent(id)).responses).toEqual([]);
+  });
+
+  it("△ の枠 (maybe) を保存でき、更新で入れ替えられる", async () => {
+    const id = await createEvent();
+    const created = await call("POST", `/api/events/${id}/responses`, {
+      name: "佐藤",
+      marks: ["2026-11-13#0"],
+      maybe: ["2026-11-13#1", "2026-11-13#1"],
+    });
+    expect(created.status).toBe(201);
+    let ev = await getEvent(id);
+    expect(ev.responses[0].maybe, "重複した △ は 1 つにまとめられること").toEqual(["2026-11-13#1"]);
+    expect(ev.responses[0].marks).toEqual(["2026-11-13#0"]);
+
+    await call("PUT", `/api/events/${id}/responses/${created.data.id}`, {
+      name: "佐藤",
+      marks: [],
+      maybe: ["2026-11-16#0"],
+    });
+    ev = await getEvent(id);
+    expect(ev.responses[0].maybe).toEqual(["2026-11-16#0"]);
+  });
+
+  it("maybe を省略した回答は △ なしとして保存される", async () => {
+    const id = await createEvent();
+    await call("POST", `/api/events/${id}/responses`, { name: "佐藤", marks: [] });
+    expect((await getEvent(id)).responses[0].maybe).toEqual([]);
+  });
+
+  it.each([
+    ["候補にない日付の △", { marks: [], maybe: ["2026-11-14#0"] }],
+    ["配列でない maybe", { marks: [], maybe: "2026-11-13#0" }],
+    ["印と △ の両方に入れた枠", { marks: ["2026-11-13#0"], maybe: ["2026-11-13#0"] }],
+  ])("%s は 400 を返す", async (_, body) => {
+    const id = await createEvent();
+    const res = await call("POST", `/api/events/${id}/responses`, { name: "田中", ...body });
+    expect(res.status).toBe(400);
   });
 
   it("同じイベントで同じ名前の回答は 409 で拒否する", async () => {

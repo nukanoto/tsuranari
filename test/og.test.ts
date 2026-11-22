@@ -26,8 +26,7 @@ describe("イベントページの OGP", () => {
         creator: "三谷",
         start: "2026-11-16",
         end: "2026-11-20",
-        unit: "class_1_6_lunch",
-        mode: "ng",
+        unit: "class_1_6_lunch_after",
       })
     ).json<{ id: string }>();
     await post(`/api/events/${id}/responses`, { name: "佐藤", marks: [] });
@@ -37,7 +36,7 @@ describe("イベントページの OGP", () => {
     expect(meta(html, 'property="og:title"')).toBe("ゼミ");
     expect(meta(html, 'property="og:url"')).toBe(`https://tsuranari.test/e/${id}`);
     const description =
-      "三谷 さんの日程調整。候補 11/16(月) 〜 11/20(金)。授業単位 (1限 〜 6限・昼休み)。回答 1 人";
+      "三谷 さんの日程調整。候補 11/16(月) 〜 11/20(金)。授業単位 (1限 〜 6限・昼休み・放課後)。回答 1 人";
     expect(meta(html, 'property="og:description"')).toBe(description);
     expect(meta(html, 'name="description"'), "検索向けの説明も同じであること").toBe(description);
     expect(html, "アプリ本体の読み込みが残っていること").toContain('<div id="root"></div>');
@@ -52,7 +51,6 @@ describe("イベントページの OGP", () => {
         start: "2026-11-16",
         end: "2026-11-16",
         unit: "day",
-        mode: "ng",
       })
     ).json<{ id: string }>();
     const html = await page(`/e/${id}`);

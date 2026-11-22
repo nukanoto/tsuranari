@@ -184,6 +184,13 @@
   font-weight: inherit;
 }
 
+.sumMaybe {
+  display: block;
+  font-size: 0.7rem;
+  font-weight: 400;
+  line-height: 1;
+}
+
 .sum.full {
   outline: 2px solid var(--best);
   outline-offset: -2px;
@@ -220,6 +227,11 @@
   font-weight: 700;
 }
 
+.maybe {
+  color: var(--best);
+  font-weight: 700;
+}
+
 .answer {
   display: grid;
   gap: 12px;
@@ -248,13 +260,13 @@
 }
 
 .mark.marked {
-  background: #ffebe9;
-  color: var(--ng);
-}
-
-.mark.marked.markOk {
   background: #dafbe1;
   color: var(--ok);
+}
+
+.mark.markMaybe {
+  background: #fff8c5;
+  color: var(--best);
 }
 
 .buttons {

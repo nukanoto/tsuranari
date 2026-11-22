@@ -2,64 +2,76 @@ import { describe, expect, it } from "vitest";
 import { formatFilter, parseFilter, selectedIds, toFilter } from "../src/client/filter";
 import { aggregate, type EventView, type ResponseView, rank } from "../src/shared";
 
-const person = (id: string, marks: string[]): ResponseView => ({
+const person = (id: string, marks: string[], maybe: string[] = []): ResponseView => ({
   id,
   name: id,
   comment: "",
   marks,
+  maybe,
   updatedAt: "",
 });
 
-// Two days x two slots. In "ng" mode a mark means "cannot attend".
-const event = (mode: "ng" | "ok"): EventView => ({
+// Two days x two slots. A mark means "can attend", and an unmarked slot means "cannot".
+const event = (responses: ResponseView[] = []): EventView => ({
   id: "ev",
   title: "t",
   creator: "c",
   memo: "",
-  mode,
   unit: "half",
   start: "2026-11-13",
   end: "2026-11-16",
   excludeWeekends: true,
   dates: ["2026-11-13", "2026-11-16"],
   slots: [{ label: "午前" }, { label: "午後" }],
-  responses: [
-    person("a", ["2026-11-13#0"]),
-    person("b", ["2026-11-13#0", "2026-11-16#1"]),
-    person("c", []),
-  ],
+  responses,
 });
 
-const okNames = (cells: ReturnType<typeof aggregate>, key: string) =>
-  cells.get(key)?.ok.map((r) => r.id);
+const ALL = ["2026-11-13#0", "2026-11-13#1", "2026-11-16#0", "2026-11-16#1"];
+
+// a can attend everything except 11/13 AM, b cannot attend 11/13 AM and 11/16 PM, c can attend all.
+const three = () =>
+  event([
+    person("a", ["2026-11-13#1", "2026-11-16#0", "2026-11-16#1"]),
+    person("b", ["2026-11-13#1", "2026-11-16#0"]),
+    person("c", ALL),
+  ]);
+
+const ids = (list: ResponseView[] | undefined) => list?.map((r) => r.id);
 
 describe("集計", () => {
-  it("× 方式ではマークしていない人が参加できる人になる", () => {
-    const cells = aggregate(event("ng"), new Set(["a", "b", "c"]));
-    expect(okNames(cells, "2026-11-13#0")).toEqual(["c"]);
-    expect(okNames(cells, "2026-11-13#1")).toEqual(["a", "b", "c"]);
-    expect(okNames(cells, "2026-11-16#1")).toEqual(["a", "c"]);
+  it("印をつけた人が参加できる人、つけていない人が参加できない人になる", () => {
+    const cells = aggregate(three(), new Set(["a", "b", "c"]));
+    expect(ids(cells.get("2026-11-13#0")?.ok)).toEqual(["c"]);
+    expect(ids(cells.get("2026-11-13#0")?.ng)).toEqual(["a", "b"]);
+    expect(ids(cells.get("2026-11-13#1")?.ok)).toEqual(["a", "b", "c"]);
+    expect(ids(cells.get("2026-11-16#1")?.ok)).toEqual(["a", "c"]);
     expect(cells.size, "全ての枠が集計されること").toBe(4);
   });
 
-  it("○ 方式ではマークした人が参加できる人になる", () => {
-    const cells = aggregate(event("ok"), new Set(["a", "b", "c"]));
-    expect(okNames(cells, "2026-11-13#0")).toEqual(["a", "b"]);
-    expect(cells.get("2026-11-13#0")?.ng.map((r) => r.id)).toEqual(["c"]);
+  it("選んだ人だけで集計し、選ばなかった人はどれにも入らない", () => {
+    const cell = aggregate(three(), new Set(["a"])).get("2026-11-16#1");
+    expect(ids(cell?.ok)).toEqual(["a"]);
+    expect(cell?.ng, "b は選ばれていないので × にも数えないこと").toEqual([]);
   });
 
-  it("選んだ人だけで集計し、選ばなかった人はどちらにも入らない", () => {
-    const cells = aggregate(event("ng"), new Set(["a"]));
-    const cell = cells.get("2026-11-16#1");
-    expect(cell?.ok.map((r) => r.id)).toEqual(["a"]);
-    expect(cell?.ng, "b は選ばれていないので × にも数えないこと").toEqual([]);
+  it("△ は ○ にも × にも数えず、maybe に入る", () => {
+    const ev = event([person("a", ["2026-11-13#0"], ["2026-11-13#1"]), person("b", [])]);
+    const cells = aggregate(ev, new Set(["a", "b"]));
+    const circle = cells.get("2026-11-13#0");
+    expect([ids(circle?.ok), ids(circle?.maybe), ids(circle?.ng)]).toEqual([["a"], [], ["b"]]);
+    const triangle = cells.get("2026-11-13#1");
+    expect([ids(triangle?.ok), ids(triangle?.maybe), ids(triangle?.ng)]).toEqual([
+      [],
+      ["a"],
+      ["b"],
+    ]);
   });
 });
 
 describe("ベスト候補の順位付け", () => {
   it("参加できる人数の多い順に並べ、同数なら日時の早い順にする", () => {
-    const best = rank(event("ng"), new Set(["a", "b", "c"]), 10);
-    // 11/13 PM and 11/16 AM have all three; 11/16 PM has two; 11/13 AM has one.
+    const best = rank(three(), new Set(["a", "b", "c"]), 10);
+    // 11/13 PM and 11/16 AM have all three, 11/16 PM has two, 11/13 AM has one.
     expect(best.map((s) => s.slot)).toEqual([
       "2026-11-13#1",
       "2026-11-16#0",
@@ -74,8 +86,33 @@ describe("ベスト候補の順位付け", () => {
     });
   });
 
+  it("× が少ない順に並べ、同数なら △ が少ない順にする", () => {
+    const ev = event([
+      person("a", ["2026-11-16#0"], ["2026-11-13#1", "2026-11-16#1"]),
+      person("b", ["2026-11-13#0", "2026-11-13#1", "2026-11-16#0"], ["2026-11-16#1"]),
+    ]);
+    // 11/16 AM: both can attend. 11/13 PM: a is maybe. 11/16 PM: both maybe.
+    // 11/13 AM: a cannot attend, which ranks last even though b is available.
+    const best = rank(ev, new Set(["a", "b"]), 10);
+    expect(best.map((s) => s.slot)).toEqual([
+      "2026-11-16#0",
+      "2026-11-13#1",
+      "2026-11-16#1",
+      "2026-11-13#0",
+    ]);
+    expect(best[1], "△ の人が maybe に入ること").toMatchObject({ ok: ["b"], maybe: ["a"], ng: [] });
+    expect(best[3], "× の人が ng に入ること").toMatchObject({ ok: ["b"], maybe: [], ng: ["a"] });
+  });
+
+  it("全員が × の枠は含めず、△ が 1 人でもいれば含める", () => {
+    const allNg = event([person("a", []), person("b", [])]);
+    expect(rank(allNg, new Set(["a", "b"]), 10)).toEqual([]);
+    const oneMaybe = event([person("a", []), person("b", [], ["2026-11-13#0"])]);
+    expect(rank(oneMaybe, new Set(["a", "b"]), 10).map((s) => s.slot)).toEqual(["2026-11-13#0"]);
+  });
+
   it("時間帯のある枠は、順位にもその時間帯が入る", () => {
-    const ev = event("ng");
+    const ev = three();
     ev.slots = [
       { label: "1限", time: "8:40-9:55" },
       { label: "2限", time: "10:10-11:25" },
@@ -85,18 +122,13 @@ describe("ベスト候補の順位付け", () => {
   });
 
   it("件数の上限を守り、誰も選ばなければ空になる", () => {
-    expect(rank(event("ng"), new Set(["a", "b", "c"]), 2)).toHaveLength(2);
-    expect(rank(event("ng"), new Set(), 10)).toEqual([]);
-  });
-
-  it("誰も参加できない枠は含めない", () => {
-    // In ok mode only a and b marked 11/13 AM, so c alone has no slot.
-    expect(rank(event("ok"), new Set(["c"]), 10)).toEqual([]);
+    expect(rank(three(), new Set(["a", "b", "c"]), 2)).toHaveLength(2);
+    expect(rank(three(), new Set(), 10)).toEqual([]);
   });
 });
 
 describe("個人フィルタ", () => {
-  const responses = event("ng").responses;
+  const responses = three().responses;
 
   it("hash がなければ全員を選ぶ", () => {
     expect(parseFilter("")).toBeNull();

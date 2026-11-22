@@ -53,7 +53,9 @@ function Loaded(props: { ev: Accessor<EventView>; refetch: () => unknown }) {
   createEffect(() => {
     document.title = `${ev().title} - tsuranari`;
   });
-  const maxOk = createMemo(() => Math.max(0, ...[...cells().values()].map((c) => c.ok.length)));
+  const maxOk = createMemo(() =>
+    Math.max(0, ...[...cells().values()].map((c) => c.ok.length + c.maybe.length)),
+  );
 
   const toggle = (id: string) => {
     const next = new Set(selected());
@@ -190,7 +192,7 @@ function Loaded(props: { ev: Accessor<EventView>; refetch: () => unknown }) {
                     <For each={ev().dates}>
                       {(d) => {
                         const key = slotKey(d, i());
-                        const cell = () => cells().get(key) ?? { ok: [], ng: [] };
+                        const cell = () => cells().get(key) ?? { ok: [], maybe: [], ng: [] };
                         const full = () => selected().size > 0 && cell().ng.length === 0;
                         return (
                           <td
@@ -201,8 +203,11 @@ function Loaded(props: { ev: Accessor<EventView>; refetch: () => unknown }) {
                               [styles.active]: active() === key,
                             }}
                             style={{
+                              // A maybe counts as half, so a slot full of triangles is lighter.
                               "--ratio":
-                                selected().size === 0 ? 0 : cell().ok.length / selected().size,
+                                selected().size === 0
+                                  ? 0
+                                  : (cell().ok.length + cell().maybe.length / 2) / selected().size,
                             }}
                           >
                             <button
@@ -210,7 +215,10 @@ function Loaded(props: { ev: Accessor<EventView>; refetch: () => unknown }) {
                               title={describe(key)}
                               onClick={() => setActive(active() === key ? null : key)}
                             >
-                              {cell().ok.length}
+                              {cell().ok.length + cell().maybe.length}
+                              <Show when={cell().maybe.length > 0}>
+                                <span class={styles.sumMaybe}>△{cell().maybe.length}</span>
+                              </Show>
                             </button>
                           </td>
                         );
@@ -227,7 +235,7 @@ function Loaded(props: { ev: Accessor<EventView>; refetch: () => unknown }) {
           when={activeCell()}
           fallback={
             <p class={styles.muted}>
-              セルを選ぶと、参加できる人と参加できない人を表示します。
+              数字は参加できる人数 (△ を含む) です。セルを選ぶと、○ △ × の人を表示します。
               <Show when={maxOk() > 0}> 最大 {maxOk()} 人が参加できます。</Show>
             </p>
           }
@@ -239,6 +247,12 @@ function Loaded(props: { ev: Accessor<EventView>; refetch: () => unknown }) {
                 <span class={styles.ok}>○ {cell().ok.length} 人</span>{" "}
                 {cell()
                   .ok.map((r) => r.name)
+                  .join("、")}
+              </p>
+              <p>
+                <span class={styles.maybe}>△ {cell().maybe.length} 人</span>{" "}
+                {cell()
+                  .maybe.map((r) => r.name)
                   .join("、")}
               </p>
               <p>
@@ -257,6 +271,10 @@ function Loaded(props: { ev: Accessor<EventView>; refetch: () => unknown }) {
   );
 }
 
+type Pick = "mark" | "maybe";
+
+const NEXT: Record<Pick | "none", Pick | "none"> = { none: "mark", mark: "maybe", maybe: "none" };
+
 function AnswerForm(props: {
   ev: Accessor<EventView>;
   editing: Accessor<ResponseView | null>;
@@ -266,7 +284,7 @@ function AnswerForm(props: {
   const ev = props.ev;
   const [name, setName] = createSignal("");
   const [comment, setComment] = createSignal("");
-  const [marks, setMarks] = createSignal<ReadonlySet<string>>(new Set());
+  const [picks, setPicks] = createSignal<ReadonlyMap<string, Pick>>(new Map());
   const [error, setError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   let form: HTMLElement | undefined;
@@ -275,21 +293,27 @@ function AnswerForm(props: {
     on(props.editing, (r) => {
       setName(r?.name ?? "");
       setComment(r?.comment ?? "");
-      setMarks(new Set(r?.marks ?? []));
+      setPicks(
+        new Map<string, Pick>([
+          ...(r?.marks ?? []).map((k) => [k, "mark"] as const),
+          ...(r?.maybe ?? []).map((k) => [k, "maybe"] as const),
+        ]),
+      );
       setError("");
       if (r) form?.scrollIntoView({ behavior: "smooth" });
     }),
   );
 
-  // Drag painting: the first cell decides whether the stroke marks or clears.
-  let paint: boolean | null = null;
-  const apply = (keys: string[], value: boolean) => {
-    const next = new Set(marks());
+  // Each tap moves a cell one step: blank -> circle -> triangle -> blank. A drag paints every
+  // cell it crosses with the state the first cell moved to.
+  let paint: Pick | "none" | null = null;
+  const apply = (keys: string[], value: Pick | "none") => {
+    const next = new Map(picks());
     for (const k of keys) {
-      if (value) next.add(k);
-      else next.delete(k);
+      if (value === "none") next.delete(k);
+      else next.set(k, value);
     }
-    setMarks(next);
+    setPicks(next);
   };
   const stop = () => {
     paint = null;
@@ -299,16 +323,21 @@ function AnswerForm(props: {
 
   const toggleDay = (date: string) => {
     const keys = ev().slots.map((_, i) => slotKey(date, i));
-    apply(keys, !keys.every((k) => marks().has(k)));
+    apply(keys, keys.every((k) => picks().get(k) === "mark") ? "none" : "mark");
   };
 
-  const markSymbol = () => (ev().mode === "ng" ? "×" : "○");
+  const keysOf = (kind: Pick) => [...picks()].filter(([, v]) => v === kind).map(([k]) => k);
 
   const submit = async (e: SubmitEvent) => {
     e.preventDefault();
     setBusy(true);
     setError("");
-    const body = { name: name(), comment: comment(), marks: [...marks()] };
+    const body = {
+      name: name(),
+      comment: comment(),
+      marks: keysOf("mark"),
+      maybe: keysOf("maybe"),
+    };
     const r = props.editing();
     try {
       const { id } = await api<{ id: string }>(
@@ -318,7 +347,7 @@ function AnswerForm(props: {
       props.onSaved(r ? null : id);
       setName("");
       setComment("");
-      setMarks(new Set<string>());
+      setPicks(new Map());
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -352,10 +381,9 @@ function AnswerForm(props: {
           </label>
         </div>
         <p class={styles.muted}>
-          {ev().mode === "ng"
-            ? "都合がつかない時間に × をつけてください。"
-            : "都合がつく時間に ○ をつけてください。"}
-          ドラッグでまとめて選べます。日付を押すとその日をまとめて切り替えます。
+          何も付けない時間は都合がつかない (×) 扱いです。押すと ○ (都合がつく) に、もう一度押すと △
+          (行けるかもしれない) になり、もう一度押すと元に戻ります。
+          ドラッグでまとめて塗れます。日付を押すとその日をまとめて切り替えます。
         </p>
         <div class={styles.scroll}>
           <table class={styles.grid}>
@@ -386,24 +414,24 @@ function AnswerForm(props: {
                     <For each={ev().dates}>
                       {(d) => {
                         const key = slotKey(d, i());
-                        const marked = () => marks().has(key);
+                        const pick = () => picks().get(key);
                         return (
                           <td
                             class={styles.mark}
                             classList={{
-                              [styles.marked]: marked(),
-                              [styles.markOk]: ev().mode === "ok",
+                              [styles.marked]: pick() === "mark",
+                              [styles.markMaybe]: pick() === "maybe",
                             }}
                             onPointerDown={(e) => {
                               e.preventDefault();
-                              paint = !marked();
+                              paint = NEXT[pick() ?? "none"];
                               apply([key], paint);
                             }}
                             onPointerEnter={() => {
                               if (paint !== null) apply([key], paint);
                             }}
                           >
-                            {marked() ? markSymbol() : ""}
+                            {pick() === "mark" ? "○" : pick() === "maybe" ? "△" : ""}
                           </td>
                         );
                       }}

@@ -1,10 +1,8 @@
 // Event and response operations shared by the REST API and the MCP server.
 import {
   type EventView,
-  isMode,
   isUnit,
   MAX_DAYS,
-  type Mode,
   type ResponseView,
   slotKey,
   UNITS,
@@ -28,7 +26,6 @@ type EventRow = {
   end_date: string;
   unit: Unit;
   exclude_weekends: number;
-  mode: Mode;
   memo: string;
 };
 
@@ -37,6 +34,7 @@ type ResponseRow = {
   name: string;
   comment: string;
   marks: string;
+  maybe: string;
   updated_at: string;
 };
 
@@ -47,11 +45,15 @@ export type EventInput = {
   start: string;
   end: string;
   unit: Unit;
-  mode: Mode;
   excludeWeekends: boolean;
 };
 
-export type ResponseInput = { name: string; comment: string; marks: string[] };
+export type ResponseInput = {
+  name: string;
+  comment: string;
+  marks: string[];
+  maybe: string[];
+};
 
 const DAY_MS = 86_400_000;
 
@@ -106,8 +108,6 @@ export function parseEvent(body: Record<string, unknown> | null): EventInput {
   }
   const unit = body?.unit;
   if (!isUnit(unit)) throw new ApiError(400, "unknown unit");
-  const mode = body?.mode;
-  if (!isMode(mode)) throw new ApiError(400, "unknown mode");
   const input: EventInput = {
     title,
     creator,
@@ -115,7 +115,6 @@ export function parseEvent(body: Record<string, unknown> | null): EventInput {
     start: body?.start as string,
     end: body?.end as string,
     unit,
-    mode,
     excludeWeekends: body?.excludeWeekends === true,
   };
   if (listDates(input.start, input.end, input.excludeWeekends).length === 0) {
@@ -124,19 +123,26 @@ export function parseEvent(body: Record<string, unknown> | null): EventInput {
   return input;
 }
 
+function slotList(v: unknown, field: string, valid: ReadonlySet<string>): string[] {
+  if (!Array.isArray(v)) throw new ApiError(400, `${field} must be an array`);
+  const unknown = v.find((m) => typeof m !== "string" || !valid.has(m));
+  if (unknown !== undefined) throw new ApiError(400, `unknown slot: ${JSON.stringify(unknown)}`);
+  return [...new Set(v as string[])];
+}
+
 function parseResponse(
   body: Record<string, unknown> | null,
   valid: ReadonlySet<string>,
 ): ResponseInput {
   const name = text(body?.name, 50, true, "名前は 1 から 50 文字で入力してください");
   const comment = text(body?.comment, 200, false, "コメントは 200 文字以内で入力してください");
-  const marks: unknown = body?.marks;
-  if (!Array.isArray(marks)) throw new ApiError(400, "marks must be an array");
-  const unknown = marks.find((m) => typeof m !== "string" || !valid.has(m));
-  if (unknown !== undefined) {
-    throw new ApiError(400, `unknown slot: ${JSON.stringify(unknown)}`);
+  const marks = slotList(body?.marks, "marks", valid);
+  const maybe = slotList(body?.maybe ?? [], "maybe", valid);
+  const both = marks.find((m) => maybe.includes(m));
+  if (both !== undefined) {
+    throw new ApiError(400, `slot is in both marks and maybe: ${JSON.stringify(both)}`);
   }
-  return { name, comment, marks: [...new Set(marks as string[])] };
+  return { name, comment, marks, maybe };
 }
 
 function newId(): string {
@@ -152,7 +158,6 @@ const toInput = (ev: EventRow): EventInput => ({
   start: ev.start_date,
   end: ev.end_date,
   unit: ev.unit,
-  mode: ev.mode,
   excludeWeekends: ev.exclude_weekends === 1,
 });
 
@@ -165,7 +170,7 @@ async function loadEvent(db: D1Database, id: string): Promise<EventRow> {
 async function loadResponses(db: D1Database, eventId: string): Promise<ResponseView[]> {
   const { results } = await db
     .prepare(
-      `SELECT id, name, comment, marks, updated_at FROM responses
+      `SELECT id, name, comment, marks, maybe, updated_at FROM responses
        WHERE event_id = ? ORDER BY created_at, id`,
     )
     .bind(eventId)
@@ -175,6 +180,7 @@ async function loadResponses(db: D1Database, eventId: string): Promise<ResponseV
     name: r.name,
     comment: r.comment,
     marks: JSON.parse(r.marks),
+    maybe: JSON.parse(r.maybe),
     updatedAt: r.updated_at,
   }));
 }
@@ -195,7 +201,6 @@ export async function getEvent(db: D1Database, id: string): Promise<EventView> {
     title: ev.title,
     creator: ev.creator,
     memo: ev.memo,
-    mode: ev.mode,
     unit: ev.unit,
     start: input.start,
     end: input.end,
@@ -211,8 +216,8 @@ export async function createEvent(db: D1Database, input: EventInput): Promise<st
   await db
     .prepare(
       `INSERT INTO events
-         (id, title, creator, start_date, end_date, unit, exclude_weekends, mode, memo, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, title, creator, start_date, end_date, unit, exclude_weekends, memo, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -222,7 +227,6 @@ export async function createEvent(db: D1Database, input: EventInput): Promise<st
       input.end,
       input.unit,
       input.excludeWeekends ? 1 : 0,
-      input.mode,
       input.memo,
       new Date().toISOString(),
     )
@@ -230,9 +234,9 @@ export async function createEvent(db: D1Database, input: EventInput): Promise<st
   return id;
 }
 
-// Applies a partial change. Changing the unit or mode would silently change what
-// existing marks mean, so it is refused once someone has answered. Marks that fall
-// outside a new date range are dropped.
+// Applies a partial change. Changing the unit would silently change what existing marks
+// mean, so it is refused once someone has answered. Marks that fall outside a new date
+// range are dropped.
 export async function updateEvent(
   db: D1Database,
   id: string,
@@ -242,18 +246,24 @@ export async function updateEvent(
   const current = toInput(ev);
   const next = parseEvent({ ...current, ...patch });
   const responses = await loadResponses(db, id);
-  if (responses.length > 0 && (next.unit !== current.unit || next.mode !== current.mode)) {
-    throw new ApiError(409, "回答があるイベントは時間単位と回答方式を変更できません");
+  if (responses.length > 0 && next.unit !== current.unit) {
+    throw new ApiError(409, "回答があるイベントは時間単位を変更できません");
   }
   const valid = validSlots(next);
   const pruned = responses
-    .map((r) => ({ r, marks: r.marks.filter((m) => valid.has(m)) }))
-    .filter(({ r, marks }) => marks.length !== r.marks.length);
+    .map((r) => ({
+      r,
+      marks: r.marks.filter((m) => valid.has(m)),
+      maybe: r.maybe.filter((m) => valid.has(m)),
+    }))
+    .filter(
+      ({ r, marks, maybe }) => marks.length !== r.marks.length || maybe.length !== r.maybe.length,
+    );
   await db.batch([
     db
       .prepare(
         `UPDATE events SET title = ?, creator = ?, memo = ?, start_date = ?, end_date = ?,
-           unit = ?, mode = ?, exclude_weekends = ? WHERE id = ?`,
+           unit = ?, exclude_weekends = ? WHERE id = ?`,
       )
       .bind(
         next.title,
@@ -262,12 +272,13 @@ export async function updateEvent(
         next.start,
         next.end,
         next.unit,
-        next.mode,
         next.excludeWeekends ? 1 : 0,
         id,
       ),
-    ...pruned.map(({ r, marks }) =>
-      db.prepare("UPDATE responses SET marks = ? WHERE id = ?").bind(JSON.stringify(marks), r.id),
+    ...pruned.map(({ r, marks, maybe }) =>
+      db
+        .prepare("UPDATE responses SET marks = ?, maybe = ? WHERE id = ?")
+        .bind(JSON.stringify(marks), JSON.stringify(maybe), r.id),
     ),
   ]);
 }
@@ -284,10 +295,19 @@ export async function addResponse(
   const now = new Date().toISOString();
   await db
     .prepare(
-      `INSERT INTO responses (id, event_id, name, comment, marks, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO responses (id, event_id, name, comment, marks, maybe, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .bind(id, eventId, input.name, input.comment, JSON.stringify(input.marks), now, now)
+    .bind(
+      id,
+      eventId,
+      input.name,
+      input.comment,
+      JSON.stringify(input.marks),
+      JSON.stringify(input.maybe),
+      now,
+      now,
+    )
     .run();
   return id;
 }
@@ -303,13 +323,14 @@ export async function updateResponse(
   await ensureNameFree(db, eventId, input.name, responseId);
   const res = await db
     .prepare(
-      `UPDATE responses SET name = ?, comment = ?, marks = ?, updated_at = ?
+      `UPDATE responses SET name = ?, comment = ?, marks = ?, maybe = ?, updated_at = ?
        WHERE id = ? AND event_id = ?`,
     )
     .bind(
       input.name,
       input.comment,
       JSON.stringify(input.marks),
+      JSON.stringify(input.maybe),
       new Date().toISOString(),
       responseId,
       eventId,

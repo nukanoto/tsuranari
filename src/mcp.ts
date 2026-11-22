@@ -24,7 +24,11 @@ A slot is written as "YYYY-MM-DD#i", where i is the index into the event's "slot
 Every tool returns the event after the change, so there is no need to call get_event again.
 The result includes "url" (share it with humans), "responses", and "best": the slots most of
 the selected participants can attend, best first. Pass "with" to get_event to rank slots for
-only some participants.`;
+only some participants.
+
+Each response has "marks": the slots the participant can attend (a circle), where an unmarked slot
+means they cannot, and "maybe": slots answered with a triangle, meaning they might be able to attend. In "best", every slot lists "ok", "maybe" and "ng" names;
+slots are ranked by fewest "ng", then fewest "maybe".`;
 
 const unitKeys = Object.keys(UNITS) as [Unit, ...Unit[]];
 
@@ -45,11 +49,6 @@ const eventFields = {
       .map(([k, u]) => `${k}: ${u.label}`)
       .join("; "),
   ),
-  mode: z
-    .enum(["ng", "ok"])
-    .describe(
-      "How the web form asks: ng = participants mark slots they cannot attend, ok = slots they can attend",
-    ),
   excludeWeekends: z.boolean().describe("Skip Saturdays and Sundays"),
 };
 
@@ -59,6 +58,11 @@ const answerFields = {
   unavailable: slotList
     .optional()
     .describe("Slots the participant CANNOT attend; all others are fine"),
+  maybe: slotList
+    .optional()
+    .describe(
+      "Slots the participant MIGHT be able to attend (a triangle). Must not also be in available or unavailable",
+    ),
 };
 
 const parseRef = (ref: string) => ref.match(/\/e\/([A-Za-z0-9]+)/)?.[1] ?? ref.trim();
@@ -69,23 +73,38 @@ function findResponse(ev: EventView, ref: string): ResponseView {
   return r;
 }
 
-// Turns "available" or "unavailable" into the stored marks, whose meaning depends on the mode.
-function toMarks(
-  ev: EventView,
-  args: { available?: string[]; unavailable?: string[] },
-): string[] | undefined {
+type Answer = { available?: string[]; unavailable?: string[]; maybe?: string[] };
+
+const allSlots = (ev: EventView) => ev.dates.flatMap((d) => ev.slots.map((_, i) => slotKey(d, i)));
+
+// Turns available / unavailable / maybe into the stored marks (slots with a circle) and maybe
+// lists. Slots listed in maybe are neither available nor unavailable, so they are left out of
+// the complement of `unavailable`. When neither available nor unavailable is given, `current`
+// supplies the marks and only maybe can change.
+function toAnswer(ev: EventView, args: Answer, current: { marks: string[]; maybe: string[] }) {
   if (args.available && args.unavailable) {
     throw new ApiError(400, "pass either available or unavailable, not both");
   }
   const given = args.available ?? args.unavailable;
-  if (!given) return undefined;
-  const marksAreAvailable = ev.mode === "ok";
-  if ((args.available !== undefined) === marksAreAvailable) return given;
-  const all = ev.dates.flatMap((d) => ev.slots.map((_, i) => slotKey(d, i)));
-  const unknown = given.find((s) => !all.includes(s));
+  if (!given) {
+    const maybe = args.maybe ?? current.maybe;
+    const dropped = new Set(maybe);
+    return { marks: current.marks.filter((m) => !dropped.has(m)), maybe };
+  }
+  const maybe = args.maybe ?? [];
+  const both = given.find((slot) => maybe.includes(slot));
+  if (both !== undefined) {
+    throw new ApiError(
+      400,
+      `slot is in both maybe and available or unavailable: ${JSON.stringify(both)}`,
+    );
+  }
+  if (args.available) return { marks: given, maybe };
+  const all = allSlots(ev);
+  const unknown = given.find((slot) => !all.includes(slot));
   if (unknown !== undefined) throw new ApiError(400, `unknown slot: ${JSON.stringify(unknown)}`);
-  const excluded = new Set(given);
-  return all.filter((s) => !excluded.has(s));
+  const excluded = new Set([...given, ...maybe]);
+  return { marks: all.filter((slot) => !excluded.has(slot)), maybe };
 }
 
 async function describe(db: D1Database, origin: string, id: string, only?: string[]) {
@@ -94,7 +113,6 @@ async function describe(db: D1Database, origin: string, id: string, only?: strin
   return {
     ...ev,
     url: `${origin}/e/${ev.id}`,
-    marksMean: ev.mode === "ng" ? "slots the participant cannot attend" : "slots they can attend",
     selected: chosen.map((r) => r.name),
     best: rank(ev, new Set(chosen.map((r) => r.id)), BEST_LIMIT),
   };
@@ -122,7 +140,6 @@ function buildServer(db: D1Database, origin: string): McpServer {
       inputSchema: {
         ...eventFields,
         memo: eventFields.memo.optional(),
-        mode: eventFields.mode.default("ng"),
         excludeWeekends: eventFields.excludeWeekends.default(true),
       },
     },
@@ -151,7 +168,7 @@ function buildServer(db: D1Database, origin: string): McpServer {
     "update_event",
     {
       description:
-        "Change an event. Omitted fields stay as they are. Unit and mode cannot change once someone has answered; marks outside a new date range are dropped.",
+        "Change an event. Omitted fields stay as they are. The unit cannot change once someone has answered; marks outside a new date range are dropped.",
       inputSchema: {
         event: eventRef,
         title: eventFields.title.optional(),
@@ -160,7 +177,6 @@ function buildServer(db: D1Database, origin: string): McpServer {
         start: eventFields.start.optional(),
         end: eventFields.end.optional(),
         unit: eventFields.unit.optional(),
-        mode: eventFields.mode.optional(),
         excludeWeekends: eventFields.excludeWeekends.optional(),
       },
     },
@@ -179,7 +195,7 @@ function buildServer(db: D1Database, origin: string): McpServer {
     "add_response",
     {
       description:
-        "Add a participant's answer. Give either `available` or `unavailable`; omitting both means available at every slot.",
+        "Add a participant's answer. Give either `available` or `unavailable`, and optionally `maybe` for triangles; omitting all means available at every slot.",
       inputSchema: {
         event: eventRef,
         name: z.string().describe("Unique within the event"),
@@ -190,8 +206,9 @@ function buildServer(db: D1Database, origin: string): McpServer {
       run(async () => {
         const id = parseRef(args.event);
         const ev = await getEvent(db, id);
-        const marks = toMarks(ev, args) ?? toMarks(ev, { unavailable: [] });
-        await addResponse(db, id, { name: args.name, comment: args.comment, marks });
+        const everyone = { marks: allSlots(ev), maybe: [] };
+        const answer = toAnswer(ev, args, everyone);
+        await addResponse(db, id, { name: args.name, comment: args.comment, ...answer });
         return describe(db, origin, id);
       }),
   );
@@ -200,7 +217,7 @@ function buildServer(db: D1Database, origin: string): McpServer {
     "update_response",
     {
       description:
-        "Change a participant's answer. Omitted fields stay as they are; `available` or `unavailable` replaces all slots.",
+        "Change a participant's answer. Omitted fields stay as they are; `available` or `unavailable` replaces all slots, and then `maybe` is replaced too (empty if omitted). `maybe` alone changes only the triangles.",
       inputSchema: {
         event: eventRef,
         response: responseRef,
@@ -216,7 +233,7 @@ function buildServer(db: D1Database, origin: string): McpServer {
         await updateResponse(db, id, r.id, {
           name: args.name ?? r.name,
           comment: args.comment ?? r.comment,
-          marks: toMarks(ev, args) ?? r.marks,
+          ...toAnswer(ev, args, r),
         });
         return describe(db, origin, id);
       }),

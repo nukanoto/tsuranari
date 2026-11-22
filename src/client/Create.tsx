@@ -1,5 +1,5 @@
 import { createSignal, For, Show } from "solid-js";
-import { MAX_DAYS, type Mode, UNITS, type Unit } from "../shared";
+import { MAX_DAYS, UNITS, type Unit } from "../shared";
 import { api } from "./api";
 import styles from "./Create.module.css";
 
@@ -15,7 +15,6 @@ export function Create() {
   const [end, setEnd] = createSignal(today());
   const [unit, setUnit] = createSignal<Unit>("hour_8_18");
   const [excludeWeekends, setExcludeWeekends] = createSignal(true);
-  const [mode, setMode] = createSignal<Mode>("ng");
   const [memo, setMemo] = createSignal("");
   const [error, setError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
@@ -34,7 +33,6 @@ export function Create() {
           end: end(),
           unit: unit(),
           excludeWeekends: excludeWeekends(),
-          mode: mode(),
           memo: memo(),
         },
       });
@@ -131,28 +129,6 @@ export function Create() {
             onChange={() => setExcludeWeekends(false)}
           />
           土日を含める
-        </label>
-      </fieldset>
-
-      <fieldset class={styles.field}>
-        <legend>回答方式</legend>
-        <label class={styles.choice}>
-          <input
-            type="radio"
-            name="mode"
-            checked={mode() === "ng"}
-            onChange={() => setMode("ng")}
-          />
-          × 都合がつかない時間をチェックする
-        </label>
-        <label class={styles.choice}>
-          <input
-            type="radio"
-            name="mode"
-            checked={mode() === "ok"}
-            onChange={() => setMode("ok")}
-          />
-          ○ 都合がつく時間をチェックする
         </label>
       </fieldset>
 

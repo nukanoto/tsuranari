@@ -21,11 +21,14 @@ const CLASS_PERIODS: Slot[] = [
   { label: "5限", time: "15:15-16:30" },
   { label: "6限", time: "16:45-18:00" },
 ];
-const LUNCH: Slot = { label: "昼休み", time: "11:25-12:15" };
-const AFTER_SCHOOL: Slot = { label: "放課後", time: "18:00〜" };
 
-// Lunch break sits between 2nd and 3rd period.
-const WITH_LUNCH = [...CLASS_PERIODS.slice(0, 2), LUNCH, ...CLASS_PERIODS.slice(2)];
+// The lunch break sits between 2nd and 3rd period.
+const CLASS_DAY: Slot[] = [
+  ...CLASS_PERIODS.slice(0, 2),
+  { label: "昼休み", time: "11:25-12:15" },
+  ...CLASS_PERIODS.slice(2),
+  { label: "放課後", time: "18:00〜" },
+];
 
 // Class periods follow the University of Tsukuba timetable.
 export const UNITS = {
@@ -48,16 +51,7 @@ export const UNITS = {
     slots: plain(range(16, 36).map((i) => `${Math.floor(i / 2)}:${i % 2 ? "30" : "00"}`)),
   },
   class_1_6: { label: "授業単位 (1限 〜 6限)", slots: CLASS_PERIODS },
-  class_1_6_after: {
-    label: "授業単位 (1限 〜 6限・放課後)",
-    slots: [...CLASS_PERIODS, AFTER_SCHOOL],
-  },
-  // Added as separate units so slot indexes of existing events never shift.
-  class_1_6_lunch: { label: "授業単位 (1限 〜 6限・昼休み)", slots: WITH_LUNCH },
-  class_1_6_lunch_after: {
-    label: "授業単位 (1限 〜 6限・昼休み・放課後)",
-    slots: [...WITH_LUNCH, AFTER_SCHOOL],
-  },
+  class_1_6_lunch_after: { label: "授業単位 (1限 〜 6限・昼休み・放課後)", slots: CLASS_DAY },
 } satisfies Record<string, { label: string; slots: Slot[] }>;
 
 export type Unit = keyof typeof UNITS;
@@ -66,19 +60,16 @@ export const isUnit = (v: unknown): v is Unit => typeof v === "string" && Object
 
 export const MAX_DAYS = 100;
 
-// "ng": participants check slots they cannot attend.
-// "ok": participants check slots they can attend.
-export type Mode = "ng" | "ok";
-
-export const isMode = (v: unknown): v is Mode => v === "ng" || v === "ok";
-
 export const slotKey = (date: string, slot: number) => `${date}#${slot}`;
 
 export type ResponseView = {
   id: string;
   name: string;
   comment: string;
+  // Slots the participant can attend (a circle). Unmarked slots mean cannot attend.
   marks: string[];
+  // Slots answered with a triangle, i.e. maybe. Never overlaps marks.
+  maybe: string[];
   updatedAt: string;
 };
 
@@ -89,6 +80,7 @@ export type RankedSlot = {
   label: string;
   time?: string;
   ok: string[];
+  maybe: string[];
   ng: string[];
 };
 
@@ -97,7 +89,6 @@ export type EventView = {
   title: string;
   creator: string;
   memo: string;
-  mode: Mode;
   unit: Unit;
   start: string;
   end: string;
@@ -107,26 +98,33 @@ export type EventView = {
   responses: ResponseView[];
 };
 
-export function isAvailable(mode: Mode, marks: ReadonlySet<string>, key: string): boolean {
-  return mode === "ok" ? marks.has(key) : !marks.has(key);
+export type Availability = "ok" | "maybe" | "ng";
+
+export function availability(
+  marks: ReadonlySet<string>,
+  maybe: ReadonlySet<string>,
+  key: string,
+): Availability {
+  if (maybe.has(key)) return "maybe";
+  return marks.has(key) ? "ok" : "ng";
 }
 
-export type Cell = { ok: ResponseView[]; ng: ResponseView[] };
+export type Cell = { ok: ResponseView[]; maybe: ResponseView[]; ng: ResponseView[] };
 
-type Grid = Pick<EventView, "mode" | "dates" | "slots" | "responses">;
+type Grid = Pick<EventView, "dates" | "slots" | "responses">;
 
-// Splits the selected participants into available / unavailable for every slot.
+// Splits the selected participants into ok / maybe / ng for every slot.
 export function aggregate(ev: Grid, selected: ReadonlySet<string>): Map<string, Cell> {
   const people = ev.responses
     .filter((r) => selected.has(r.id))
-    .map((r) => ({ r, marks: new Set(r.marks) }));
+    .map((r) => ({ r, marks: new Set(r.marks), maybe: new Set(r.maybe) }));
   const cells = new Map<string, Cell>();
   for (const date of ev.dates) {
     ev.slots.forEach((_, i) => {
       const key = slotKey(date, i);
-      const cell: Cell = { ok: [], ng: [] };
+      const cell: Cell = { ok: [], maybe: [], ng: [] };
       for (const p of people) {
-        (isAvailable(ev.mode, p.marks, key) ? cell.ok : cell.ng).push(p.r);
+        cell[availability(p.marks, p.maybe, key)].push(p.r);
       }
       cells.set(key, cell);
     });
@@ -134,12 +132,13 @@ export function aggregate(ev: Grid, selected: ReadonlySet<string>): Map<string, 
   return cells;
 }
 
-// Best slots first; ties keep chronological order because Array.sort is stable.
+// Fewest people who cannot attend first, then fewest maybes. Ties keep chronological
+// order because Array.sort is stable.
 export function rank(ev: Grid, selected: ReadonlySet<string>, limit: number): RankedSlot[] {
   if (selected.size === 0) return [];
   return [...aggregate(ev, selected)]
-    .filter(([, cell]) => cell.ok.length > 0)
-    .sort(([, a], [, b]) => b.ok.length - a.ok.length)
+    .filter(([, cell]) => cell.ok.length + cell.maybe.length > 0)
+    .sort(([, a], [, b]) => a.ng.length - b.ng.length || a.maybe.length - b.maybe.length)
     .slice(0, limit)
     .map(([key, cell]) => {
       const [date, slot] = key.split("#");
@@ -148,6 +147,7 @@ export function rank(ev: Grid, selected: ReadonlySet<string>, limit: number): Ra
         date,
         ...ev.slots[Number(slot)],
         ok: cell.ok.map((r) => r.name),
+        maybe: cell.maybe.map((r) => r.name),
         ng: cell.ng.map((r) => r.name),
       };
     });
