@@ -15,6 +15,7 @@ import { aggregate, type EventView, type ResponseView, slotKey, slotText } from 
 import { api, formatDate } from "./api";
 import styles from "./Event.module.css";
 import { type Filter, formatFilter, parseFilter, selectedIds, toFilter } from "./filter";
+import { parsePrefillName } from "./prefill";
 
 export function EventPage(props: { id: string }) {
   const [ev, { refetch }] = createResource(() => api<EventView>(`/api/events/${props.id}`));
@@ -290,8 +291,9 @@ function AnswerForm(props: {
   let form: HTMLElement | undefined;
 
   createEffect(
-    on(props.editing, (r) => {
-      setName(r?.name ?? "");
+    on(props.editing, (r, previous) => {
+      // Only the initial run has no previous editing value.
+      setName(r?.name ?? (previous === undefined ? parsePrefillName(location.hash) : ""));
       setComment(r?.comment ?? "");
       setPicks(
         new Map<string, Pick>([
