@@ -324,12 +324,7 @@
     padding: 2px;
   }
 
-  .actions {
-    margin-left: 0;
-    width: 100%;
-  }
-
   .actions button {
-    padding: 6px 12px;
+    padding: 4px 10px;
   }
 }
