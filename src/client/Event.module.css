@@ -116,6 +116,7 @@
 .grid {
   border-collapse: collapse;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .grid th,
@@ -277,5 +278,53 @@
 @media (max-width: 600px) {
   .row {
     grid-template-columns: 1fr;
+  }
+
+  .card {
+    padding: 12px;
+  }
+
+  .share {
+    flex-direction: column;
+  }
+
+  .scroll {
+    margin: 0 -12px;
+    padding: 0 12px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .grid th,
+  .grid td {
+    padding: 2px 3px;
+    font-size: 0.78rem;
+  }
+
+  .grid tbody th {
+    text-align: left;
+    box-shadow: 1px 0 0 var(--line);
+  }
+
+  .slotTime {
+    font-size: 0.64rem;
+  }
+
+  .sum,
+  .mark {
+    min-width: 40px;
+  }
+
+  .mark {
+    height: 40px;
+    font-size: 1rem;
+  }
+
+  .sum button {
+    min-height: 40px;
+    padding: 2px;
+  }
+
+  .actions button {
+    padding: 4px 10px;
   }
 }
