@@ -11,8 +11,17 @@ import {
   Show,
   Switch,
 } from "solid-js";
-import { aggregate, type EventView, type ResponseView, slotKey, slotText } from "../shared";
+import {
+  aggregate,
+  type EventView,
+  type ResponseView,
+  type Slot,
+  slotKey,
+  slotText,
+} from "../shared";
 import { api, formatDate } from "./api";
+import { CalendarGrid } from "./Calendar";
+import { usesCalendar } from "./calendar";
 import styles from "./Event.module.css";
 import { type Filter, formatFilter, parseFilter, selectedIds, toFilter } from "./filter";
 import { parsePrefillName } from "./prefill";
@@ -95,6 +104,38 @@ function Loaded(props: { ev: Accessor<EventView>; refetch: () => unknown }) {
     return `${formatDate(date).label} ${slotText(ev().slots[Number(slot)])}`;
   };
 
+  // One summary cell. The table and the month grid draw it with different tags but the same state.
+  const sumCell = (key: string) => {
+    const cell = () => cells().get(key) ?? { ok: [], maybe: [], ng: [] };
+    const full = () => selected().size > 0 && cell().ng.length === 0;
+    return {
+      classes: () => ({
+        [styles.full]: full(),
+        [styles.dim]: onlyFull() && !full(),
+        [styles.active]: active() === key,
+      }),
+      style: () => ({
+        // A maybe counts as half, so a slot full of triangles is lighter.
+        "--ratio":
+          selected().size === 0
+            ? 0
+            : (cell().ok.length + cell().maybe.length / 2) / selected().size,
+      }),
+      button: () => (
+        <button
+          type="button"
+          title={describe(key)}
+          onClick={() => setActive(active() === key ? null : key)}
+        >
+          {cell().ok.length + cell().maybe.length}
+          <Show when={cell().maybe.length > 0}>
+            <span class={styles.sumMaybe}>△{cell().maybe.length}</span>
+          </Show>
+        </button>
+      ),
+    };
+  };
+
   return (
     <div class={styles.page}>
       <section class={styles.card}>
@@ -170,67 +211,62 @@ function Loaded(props: { ev: Accessor<EventView>; refetch: () => unknown }) {
           </Show>
         </div>
 
-        <div class={styles.scroll}>
-          <table class={styles.grid}>
-            <thead>
-              <tr>
-                <th />
-                <For each={ev().dates}>
-                  {(d) => <th class={weekdayClass(d)}>{formatDate(d).label}</th>}
-                </For>
-              </tr>
-            </thead>
-            <tbody>
-              <For each={ev().slots}>
-                {(slot, i) => (
+        <Show
+          when={usesCalendar(ev().unit)}
+          fallback={
+            <div class={styles.scroll}>
+              <table class={styles.grid}>
+                <thead>
                   <tr>
-                    <th>
-                      <span class={styles.slotLabel}>{slot.label}</span>
-                      <Show when={slot.time}>
-                        <span class={styles.slotTime}>{slot.time}</span>
-                      </Show>
-                    </th>
+                    <th />
                     <For each={ev().dates}>
-                      {(d) => {
-                        const key = slotKey(d, i());
-                        const cell = () => cells().get(key) ?? { ok: [], maybe: [], ng: [] };
-                        const full = () => selected().size > 0 && cell().ng.length === 0;
-                        return (
-                          <td
-                            class={styles.sum}
-                            classList={{
-                              [styles.full]: full(),
-                              [styles.dim]: onlyFull() && !full(),
-                              [styles.active]: active() === key,
-                            }}
-                            style={{
-                              // A maybe counts as half, so a slot full of triangles is lighter.
-                              "--ratio":
-                                selected().size === 0
-                                  ? 0
-                                  : (cell().ok.length + cell().maybe.length / 2) / selected().size,
-                            }}
-                          >
-                            <button
-                              type="button"
-                              title={describe(key)}
-                              onClick={() => setActive(active() === key ? null : key)}
-                            >
-                              {cell().ok.length + cell().maybe.length}
-                              <Show when={cell().maybe.length > 0}>
-                                <span class={styles.sumMaybe}>△{cell().maybe.length}</span>
-                              </Show>
-                            </button>
-                          </td>
-                        );
-                      }}
+                      {(d) => <th class={weekdayClass(d)}>{formatDate(d).label}</th>}
                     </For>
                   </tr>
-                )}
-              </For>
-            </tbody>
-          </table>
-        </div>
+                </thead>
+                <tbody>
+                  <For each={ev().slots}>
+                    {(slot, i) => (
+                      <tr>
+                        <th>
+                          <span class={styles.slotLabel}>{slot.label}</span>
+                          <Show when={slot.time}>
+                            <span class={styles.slotTime}>{slot.time}</span>
+                          </Show>
+                        </th>
+                        <For each={ev().dates}>
+                          {(d) => {
+                            const s = sumCell(slotKey(d, i()));
+                            return (
+                              <td class={styles.sum} classList={s.classes()} style={s.style()}>
+                                {s.button()}
+                              </td>
+                            );
+                          }}
+                        </For>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
+          }
+        >
+          <CalendarGrid
+            dates={ev().dates}
+            slots={ev().slots}
+            day={(_, n) => n}
+            slot={(d, i, slot) => {
+              const s = sumCell(slotKey(d, i));
+              return (
+                <div class={styles.sum} classList={s.classes()} style={s.style()}>
+                  <span class={styles.calLabel}>{slot.label}</span>
+                  {s.button()}
+                </div>
+              );
+            }}
+          />
+        </Show>
 
         <Show
           when={activeCell()}
@@ -328,6 +364,19 @@ function AnswerForm(props: {
     apply(keys, keys.every((k) => picks().get(k) === "mark") ? "none" : "mark");
   };
 
+  // Pointer handlers shared by the table cells and the month grid cells.
+  const paintHandlers = (key: string) => ({
+    pick: () => picks().get(key),
+    onPointerDown: (e: PointerEvent) => {
+      e.preventDefault();
+      paint = NEXT[picks().get(key) ?? "none"];
+      apply([key], paint);
+    },
+    onPointerEnter: () => {
+      if (paint !== null) apply([key], paint);
+    },
+  });
+
   const keysOf = (kind: Pick) => [...picks()].filter(([, v]) => v === kind).map(([k]) => k);
 
   const submit = async (e: SubmitEvent) => {
@@ -387,63 +436,92 @@ function AnswerForm(props: {
           (行けるかもしれない) になり、もう一度押すと元に戻ります。
           ドラッグでまとめて塗れます。日付を押すとその日をまとめて切り替えます。
         </p>
-        <div class={styles.scroll}>
-          <table class={styles.grid}>
-            <thead>
-              <tr>
-                <th />
-                <For each={ev().dates}>
-                  {(d) => (
-                    <th class={weekdayClass(d)}>
-                      <button type="button" class={styles.dayButton} onClick={() => toggleDay(d)}>
-                        {formatDate(d).label}
-                      </button>
-                    </th>
-                  )}
-                </For>
-              </tr>
-            </thead>
-            <tbody>
-              <For each={ev().slots}>
-                {(slot, i) => (
+        <Show
+          when={usesCalendar(ev().unit)}
+          fallback={
+            <div class={styles.scroll}>
+              <table class={styles.grid}>
+                <thead>
                   <tr>
-                    <th>
-                      <span class={styles.slotLabel}>{slot.label}</span>
-                      <Show when={slot.time}>
-                        <span class={styles.slotTime}>{slot.time}</span>
-                      </Show>
-                    </th>
+                    <th />
                     <For each={ev().dates}>
-                      {(d) => {
-                        const key = slotKey(d, i());
-                        const pick = () => picks().get(key);
-                        return (
-                          <td
-                            class={styles.mark}
-                            classList={{
-                              [styles.marked]: pick() === "mark",
-                              [styles.markMaybe]: pick() === "maybe",
-                            }}
-                            onPointerDown={(e) => {
-                              e.preventDefault();
-                              paint = NEXT[pick() ?? "none"];
-                              apply([key], paint);
-                            }}
-                            onPointerEnter={() => {
-                              if (paint !== null) apply([key], paint);
-                            }}
+                      {(d) => (
+                        <th class={weekdayClass(d)}>
+                          <button
+                            type="button"
+                            class={styles.dayButton}
+                            onClick={() => toggleDay(d)}
                           >
-                            {pick() === "mark" ? "○" : pick() === "maybe" ? "△" : ""}
-                          </td>
-                        );
-                      }}
+                            {formatDate(d).label}
+                          </button>
+                        </th>
+                      )}
                     </For>
                   </tr>
-                )}
-              </For>
-            </tbody>
-          </table>
-        </div>
+                </thead>
+                <tbody>
+                  <For each={ev().slots}>
+                    {(slot, i) => (
+                      <tr>
+                        <th>
+                          <span class={styles.slotLabel}>{slot.label}</span>
+                          <Show when={slot.time}>
+                            <span class={styles.slotTime}>{slot.time}</span>
+                          </Show>
+                        </th>
+                        <For each={ev().dates}>
+                          {(d) => {
+                            const h = paintHandlers(slotKey(d, i()));
+                            return (
+                              <td
+                                class={styles.mark}
+                                classList={{
+                                  [styles.marked]: h.pick() === "mark",
+                                  [styles.markMaybe]: h.pick() === "maybe",
+                                }}
+                                onPointerDown={h.onPointerDown}
+                                onPointerEnter={h.onPointerEnter}
+                              >
+                                {h.pick() === "mark" ? "○" : h.pick() === "maybe" ? "△" : ""}
+                              </td>
+                            );
+                          }}
+                        </For>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
+          }
+        >
+          <CalendarGrid
+            dates={ev().dates}
+            slots={ev().slots}
+            day={(d, n) => (
+              <button type="button" class={styles.dayButton} onClick={() => toggleDay(d)}>
+                {n}
+              </button>
+            )}
+            slot={(d, i, slot: Slot) => {
+              const h = paintHandlers(slotKey(d, i));
+              return (
+                <div
+                  class={styles.mark}
+                  classList={{
+                    [styles.marked]: h.pick() === "mark",
+                    [styles.markMaybe]: h.pick() === "maybe",
+                  }}
+                  onPointerDown={h.onPointerDown}
+                  onPointerEnter={h.onPointerEnter}
+                >
+                  <span class={styles.calLabel}>{slot.label}</span>
+                  {h.pick() === "mark" ? "○" : h.pick() === "maybe" ? "△" : ""}
+                </div>
+              );
+            }}
+          />
+        </Show>
         <Show when={error()}>
           <p class={styles.error}>{error()}</p>
         </Show>
