@@ -10,6 +10,7 @@ export function monthsOf(dates: readonly string[]): string[] {
 }
 
 export function formatMonth(month: string): string {
+  if (!month) return "";
   const [y, m] = month.split("-");
   return `${y}年${Number(m)}月`;
 }

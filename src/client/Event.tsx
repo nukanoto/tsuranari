@@ -353,11 +353,16 @@ function AnswerForm(props: {
     }
     setPicks(next);
   };
+  // pointercancel fires when the browser takes a touch for scrolling, so the paint must end there too.
   const stop = () => {
     paint = null;
   };
   window.addEventListener("pointerup", stop);
-  onCleanup(() => window.removeEventListener("pointerup", stop));
+  window.addEventListener("pointercancel", stop);
+  onCleanup(() => {
+    window.removeEventListener("pointerup", stop);
+    window.removeEventListener("pointercancel", stop);
+  });
 
   const toggleDay = (date: string) => {
     const keys = ev().slots.map((_, i) => slotKey(date, i));
